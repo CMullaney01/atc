@@ -274,6 +274,8 @@ pub(super) mod tests {
                     id: format!("a{i}"),
                     agent_type: Some("Explore".to_string()),
                     since: 0,
+                    tool: None,
+                    last_seen: None,
                 })
                 .collect(),
         }

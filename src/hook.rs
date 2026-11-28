@@ -42,8 +42,26 @@ pub(crate) struct HookInput {
 pub(crate) enum Outcome {
     Update(Box<PaneState>),
     Remove,
-    Ignore,
+    Ignore(IgnoreReason),
 }
+
+/// Why an event changed nothing. The caller logs it, because an event that
+/// vanishes without a reason is how a missing subagent became impossible to
+/// explain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IgnoreReason {
+    NoPaneState,
+    NoAgentId,
+    UnknownAgent,
+    FromSubagent,
+    SameToolRecently,
+    NoMeaning,
+}
+
+/// How long one subagent's tool stays unwritten while it does not change. A
+/// write per tool call would be a write a second on a busy agent, each one
+/// saying what the record already says.
+const SAME_TOOL_FOR: u64 = 10;
 
 fn first_line(msg: &str) -> String {
     let line = msg
@@ -62,10 +80,10 @@ fn first_line(msg: &str) -> String {
 /// session with an agent running underneath it is already working.
 fn track_subagent(event: &str, input: &HookInput, prev: Option<PaneState>) -> Outcome {
     let Some(mut st) = prev else {
-        return Outcome::Ignore; // nothing known about this pane yet
+        return Outcome::Ignore(IgnoreReason::NoPaneState);
     };
     let Some(agent_id) = input.agent_id.clone() else {
-        return Outcome::Ignore;
+        return Outcome::Ignore(IgnoreReason::NoAgentId);
     };
     if event == "SubagentStart" {
         if !st.subagents.iter().any(|a| a.id == agent_id) {
@@ -73,11 +91,37 @@ fn track_subagent(event: &str, input: &HookInput, prev: Option<PaneState>) -> Ou
                 id: agent_id,
                 agent_type: input.agent_type.clone(),
                 since: state::now(),
+                tool: None,
+                last_seen: None,
             });
         }
     } else {
         st.subagents.retain(|a| a.id != agent_id);
+        if st.blocked_by.as_deref() == Some(agent_id.as_str()) {
+            st.blocked_by = None;
+        }
     }
+    Outcome::Update(Box::new(st))
+}
+
+/// Records what one subagent is doing and nothing else. The pane's own status
+/// is untouched on purpose: a session with an agent running under it is
+/// already working, and what that agent does says nothing about whether the
+/// session wants you.
+fn track_tool(agent_id: &str, input: &HookInput, prev: Option<PaneState>) -> Outcome {
+    let Some(mut st) = prev else {
+        return Outcome::Ignore(IgnoreReason::NoPaneState);
+    };
+    let Some(agent) = st.subagents.iter_mut().find(|a| a.id == agent_id) else {
+        return Outcome::Ignore(IgnoreReason::UnknownAgent);
+    };
+    let now = state::now();
+    let same_tool = agent.tool.as_deref() == input.tool_name.as_deref();
+    if same_tool && now.saturating_sub(agent.last_seen_at()) < SAME_TOOL_FOR {
+        return Outcome::Ignore(IgnoreReason::SameToolRecently);
+    }
+    agent.tool = input.tool_name.clone();
+    agent.last_seen = Some(now);
     Outcome::Update(Box::new(st))
 }
 
@@ -113,12 +157,16 @@ pub(crate) fn apply(
         return track_subagent(event, input, prev);
     }
 
+    if let (Some(agent_id), "PreToolUse" | "PostToolUse") = (input.agent_id.as_deref(), event) {
+        return track_tool(agent_id, input, prev);
+    }
+
     // What a subagent does says nothing about whether the session as a whole
     // wants input, so none of it may move the pane off what it was. The one
     // exception is a permission prompt: it is asked of you, and the session
     // gets no further until you answer it.
     if input.agent_id.is_some() && event != "PermissionRequest" {
-        return Outcome::Ignore;
+        return Outcome::Ignore(IgnoreReason::FromSubagent);
     }
 
     if event == "SessionEnd" {
@@ -130,7 +178,7 @@ pub(crate) fn apply(
     carry_over(&mut st, input, pane_id);
 
     let Some(step) = transition(event, kind, input, &mut st) else {
-        return Outcome::Ignore;
+        return Outcome::Ignore(IgnoreReason::NoMeaning);
     };
 
     if let Some(s) = step.status {
@@ -142,6 +190,9 @@ pub(crate) fn apply(
     }
     if step.stale {
         st.stale = true;
+    }
+    if st.status != Status::Blocked {
+        st.blocked_by = None;
     }
 
     Outcome::Update(Box::new(st))
@@ -194,6 +245,7 @@ fn transition(
         }
         "PermissionRequest" => {
             st.tool = input.tool_name.clone();
+            st.blocked_by = input.agent_id.clone();
             Step::to(Status::Blocked)
         }
         // A turn also ends when the session hands its work to the background,
@@ -279,9 +331,11 @@ mod tests {
         let raw = r#"{"sessionId":"s1","agentId":"a1","agentType":"Explore"}"#;
         let from_subagent: HookInput = serde_json::from_str(raw).expect("copilot payload");
 
-        assert_eq!(
-            apply("Stop", None, &from_subagent, "%6", Some(working)),
-            Outcome::Ignore,
+        assert!(
+            matches!(
+                apply("Stop", None, &from_subagent, "%6", Some(working)),
+                Outcome::Ignore(_)
+            ),
             "a subagent finishing says nothing about whether the session wants you"
         );
     }
@@ -296,6 +350,8 @@ mod tests {
             id: "a1".into(),
             agent_type: None,
             since: state::now(),
+            tool: None,
+            last_seen: None,
         });
 
         let after = updated(apply("Interrupt", None, &input(), "%6", Some(working)));
@@ -366,6 +422,8 @@ mod tests {
             id: "stale".into(),
             agent_type: None,
             since: 0,
+            tool: None,
+            last_seen: None,
         }];
         for event in ["Stop", "UserPromptSubmit", "SessionStart"] {
             let st = updated(apply(event, None, &input(), "%6", Some(pane.clone())));
@@ -381,7 +439,7 @@ mod tests {
         let i = with_agent("a1", "Explore");
         assert_eq!(
             apply("SubagentStart", None, &i, "%6", None),
-            Outcome::Ignore
+            Outcome::Ignore(IgnoreReason::NoPaneState)
         );
     }
 
@@ -396,6 +454,8 @@ mod tests {
             id: "a1".into(),
             agent_type: Some("Explore".into()),
             since: state::now(),
+            tool: None,
+            last_seen: None,
         });
         let before = working.since;
 
@@ -435,9 +495,11 @@ mod tests {
         from_subagent.agent_id = Some("a1".into());
         from_subagent.tool_name = Some("Read".into());
 
-        assert_eq!(
-            apply("PreToolUse", None, &from_subagent, "%6", Some(blocked)),
-            Outcome::Ignore,
+        assert!(
+            matches!(
+                apply("PreToolUse", None, &from_subagent, "%6", Some(blocked)),
+                Outcome::Ignore(_)
+            ),
             "the session is still waiting on an approval, whatever its agent is doing"
         );
     }
@@ -447,8 +509,14 @@ mod tests {
         let mut i = input();
         i.agent_id = Some("agent-123".into());
         i.last_assistant_message = Some("subagent done".into());
-        assert_eq!(apply("Stop", None, &i, "%6", None), Outcome::Ignore);
-        assert_eq!(apply("SubagentStop", None, &i, "%6", None), Outcome::Ignore);
+        assert!(matches!(
+            apply("Stop", None, &i, "%6", None),
+            Outcome::Ignore(_)
+        ));
+        assert!(matches!(
+            apply("SubagentStop", None, &i, "%6", None),
+            Outcome::Ignore(_)
+        ));
     }
 
     #[test]
@@ -577,11 +645,11 @@ mod tests {
     fn unknown_events_are_ignored() {
         assert_eq!(
             apply("CwdChanged", None, &input(), "%6", None),
-            Outcome::Ignore
+            Outcome::Ignore(IgnoreReason::NoMeaning)
         );
         assert_eq!(
             apply("Notification", Some("auth_success"), &input(), "%6", None),
-            Outcome::Ignore
+            Outcome::Ignore(IgnoreReason::NoMeaning)
         );
     }
 
@@ -596,6 +664,152 @@ mod tests {
         let st = updated(apply("PostToolUse", None, &i, "%6", Some(prev)));
         assert_eq!(st.since, before);
         assert_eq!(st.tool.as_deref(), Some("Edit"));
+    }
+
+    /// A permission prompt is the one thing an agent can do that stops the
+    /// whole session, so the pane has to say which agent is holding it up
+    /// without casting any suspicion on its siblings.
+    #[test]
+    fn a_subagents_permission_request_names_the_agent_that_asked() {
+        let mut working = PaneState::new("%54");
+        working.status = Status::Working;
+        for id in ["b1", "b2"] {
+            working.subagents.push(state::Subagent {
+                id: id.into(),
+                agent_type: Some("Explore".into()),
+                since: state::now(),
+                tool: None,
+                last_seen: None,
+            });
+        }
+
+        let mut asked = input();
+        asked.agent_id = Some("b2".into());
+        asked.tool_name = Some("Bash".into());
+        let st = updated(apply(
+            "PermissionRequest",
+            None,
+            &asked,
+            "%54",
+            Some(working),
+        ));
+
+        assert_eq!(st.status, Status::Blocked);
+        assert_eq!(st.tool.as_deref(), Some("Bash"));
+        assert_eq!(st.blocked_by.as_deref(), Some("b2"));
+        assert_eq!(st.subagents.len(), 2, "no record is added or removed");
+
+        // Only an answered prompt or that agent's own stop takes the marker
+        // off, and neither says anything about the other agent.
+        let mut stopped = input();
+        stopped.agent_id = Some("b2".into());
+        let after_stop = updated(apply(
+            "SubagentStop",
+            None,
+            &stopped,
+            "%54",
+            Some(st.clone()),
+        ));
+        assert_eq!(after_stop.blocked_by, None);
+        assert_eq!(after_stop.subagents.len(), 1);
+
+        let answered = updated(apply("PostToolUse", None, &input(), "%54", Some(st)));
+        assert_eq!(answered.status, Status::Working);
+        assert_eq!(answered.blocked_by, None);
+    }
+
+    /// Liveness is the one fact the store cannot carry, and recording it must
+    /// not cost the pane's own status, nor a write per tool call.
+    #[test]
+    fn a_subagents_tool_is_recorded_without_touching_the_pane() {
+        let base_revision = r#"{"pane_id":"%6","status":"working","since":1,"source":"claude",
+            "subagents":[{"id":"a1","agent_type":"researcher","since":1}]}"#;
+        let old: PaneState = serde_json::from_str(base_revision).expect("older files still load");
+        assert_eq!(old.subagents[0].last_seen, None);
+        assert_eq!(old.subagents[0].last_seen_at(), 1);
+
+        let mut call = input();
+        call.agent_id = Some("a1".into());
+        call.tool_name = Some("Bash".into());
+        let first = updated(apply("PreToolUse", None, &call, "%6", Some(old.clone())));
+        let agent = &first.subagents[0];
+        assert_eq!(agent.tool.as_deref(), Some("Bash"));
+        assert!(agent.last_seen_at() >= state::now() - 1);
+        assert_eq!(
+            first.status, old.status,
+            "the pane's own status is not ours"
+        );
+        assert_eq!(first.stale, old.stale);
+        assert_eq!(first.since, old.since);
+
+        // The same tool again, four seconds later: the record would say what it
+        // already says.
+        let mut again = first.clone();
+        again.subagents[0].last_seen = Some(state::now() - 4);
+        assert_eq!(
+            apply("PreToolUse", None, &call, "%6", Some(again.clone())),
+            Outcome::Ignore(IgnoreReason::SameToolRecently)
+        );
+
+        // A different tool is news whenever it arrives.
+        let mut read = input();
+        read.agent_id = Some("a1".into());
+        read.tool_name = Some("Read".into());
+        let third = updated(apply("PostToolUse", None, &read, "%6", Some(again.clone())));
+        assert_eq!(third.subagents[0].tool.as_deref(), Some("Read"));
+        assert!(third.subagents[0].last_seen_at() >= state::now() - 1);
+        assert_eq!(third.subagents.len(), 1, "no record is added or removed");
+        assert_eq!(third.status, old.status);
+        assert_eq!(third.stale, old.stale);
+
+        // Ten seconds of silence is worth a write even for the same tool,
+        // because the record's age is what says the agent is still there.
+        let mut quiet = again;
+        quiet.subagents[0].last_seen = Some(state::now() - 11);
+        let refreshed = updated(apply("PreToolUse", None, &call, "%6", Some(quiet)));
+        assert!(refreshed.subagents[0].last_seen_at() >= state::now() - 1);
+    }
+
+    /// Every one of these was a silent return before, which is why a pane with
+    /// no agents in its list could not be explained.
+    #[test]
+    fn every_dropped_event_says_why_it_was_dropped() {
+        let mut from_agent = input();
+        from_agent.agent_id = Some("a1".into());
+        from_agent.tool_name = Some("Bash".into());
+
+        assert_eq!(
+            apply("SubagentStart", None, &from_agent, "%6", None),
+            Outcome::Ignore(IgnoreReason::NoPaneState)
+        );
+        assert_eq!(
+            apply(
+                "SubagentStart",
+                None,
+                &input(),
+                "%6",
+                Some(PaneState::new("%6"))
+            ),
+            Outcome::Ignore(IgnoreReason::NoAgentId)
+        );
+        assert_eq!(
+            apply(
+                "PreToolUse",
+                None,
+                &from_agent,
+                "%6",
+                Some(PaneState::new("%6"))
+            ),
+            Outcome::Ignore(IgnoreReason::UnknownAgent)
+        );
+        assert_eq!(
+            apply("Stop", None, &from_agent, "%6", Some(PaneState::new("%6"))),
+            Outcome::Ignore(IgnoreReason::FromSubagent)
+        );
+        assert_eq!(
+            apply("CwdChanged", None, &input(), "%6", None),
+            Outcome::Ignore(IgnoreReason::NoMeaning)
+        );
     }
 
     #[test]

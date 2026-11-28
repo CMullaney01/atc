@@ -14,6 +14,7 @@ mod doctor;
 mod hook;
 mod pane;
 mod process;
+mod rex;
 mod state;
 mod tmux;
 mod ui;
@@ -198,9 +199,16 @@ fn cmd_hook(args: &[String]) {
     let wrote = state::with_lock(&state::dir(), &pane_id, |dir| {
         let prev = state::load_in(dir, &pane_id);
         let was = prev.as_ref().map(|p| (p.status, p.stale));
+        let had = prev.as_ref().map_or(0, |p| p.subagents.len());
         match hook::apply(event, kind, &input, &pane_id, prev) {
             Outcome::Update(mut st) => {
                 st.source = tool.id().to_string();
+                if st.subagents.len() < had {
+                    log(&format!(
+                        "{event} for {pane_id} cleared {} of {had} agent records",
+                        had - st.subagents.len()
+                    ));
+                }
                 state::save_in(dir, &st)?;
                 // Tool events fire constantly; only touch tmux when what the
                 // bar actually draws has changed.
@@ -211,7 +219,12 @@ fn cmd_hook(args: &[String]) {
                 })
             }
             Outcome::Remove => state::remove_in(dir, &pane_id).map(|()| Announce::Gone),
-            Outcome::Ignore => Ok(Announce::Nothing),
+            Outcome::Ignore(reason) => {
+                log(&format!(
+                    "{event} for {pane_id} changed nothing: {reason:?}"
+                ));
+                Ok(Announce::Nothing)
+            }
         }
     });
     match wrote {
@@ -702,9 +715,8 @@ mod tests {
                     "%1",
                     Some(state::PaneState::new("%1")),
                 );
-                assert_ne!(
-                    outcome,
-                    Outcome::Ignore,
+                assert!(
+                    !matches!(outcome, Outcome::Ignore(_)),
                     "{tool} registers {} -> {event}, which the handler ignores",
                     spec.event
                 );

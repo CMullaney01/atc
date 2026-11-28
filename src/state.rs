@@ -17,6 +17,9 @@ pub(crate) enum FailureClass {
     /// Drop what this call was going to write and let whoever owns the fact
     /// write it again.
     Reset,
+    /// Refuse this one input and carry on with everything else, having changed
+    /// nothing.
+    Reject,
 }
 
 #[derive(Debug)]
@@ -141,6 +144,15 @@ pub(crate) struct Subagent {
     #[serde(default)]
     pub(crate) agent_type: Option<String>,
     pub(crate) since: u64,
+    /// What this agent was last doing, which is the one thing only its own
+    /// events can say.
+    #[serde(default)]
+    pub(crate) tool: Option<String>,
+    /// When an event from this agent last arrived. Defaulted, and an Option
+    /// rather than a plain number, because a record written before liveness
+    /// was tracked would otherwise read as last seen in 1970.
+    #[serde(default)]
+    pub(crate) last_seen: Option<u64>,
 }
 
 impl Subagent {
@@ -153,6 +165,12 @@ impl Subagent {
 
     pub(crate) fn age_secs(&self) -> u64 {
         now().saturating_sub(self.since)
+    }
+
+    /// When this agent was last heard from. A record that has said nothing
+    /// since it was written is as old as the record, not older.
+    pub(crate) fn last_seen_at(&self) -> u64 {
+        self.last_seen.unwrap_or(self.since)
     }
 }
 
@@ -179,6 +197,10 @@ pub(crate) struct PaneState {
     /// still load.
     #[serde(default)]
     pub(crate) subagents: Vec<Subagent>,
+    /// Which subagent asked for the permission this pane is blocked on, when
+    /// it was one of them rather than the session itself.
+    #[serde(default)]
+    pub(crate) blocked_by: Option<String>,
 }
 
 fn default_source() -> String {
@@ -199,6 +221,7 @@ impl PaneState {
             last_message: None,
             source: default_source(),
             subagents: Vec::new(),
+            blocked_by: None,
         }
     }
 
@@ -463,6 +486,31 @@ mod tests {
         assert!(st.subagents.is_empty());
     }
 
+    /// A record from before liveness was tracked has said nothing since it was
+    /// written, which is not the same as having last spoken in 1970.
+    #[test]
+    fn a_subagent_record_written_before_liveness_reads_as_current() {
+        let old = r#"{"pane_id":"%6","status":"working","since":1,"source":"claude",
+                      "subagents":[{"id":"a1","agent_type":"researcher","since":1}]}"#;
+        let st: PaneState = serde_json::from_str(old).expect("older files must still load");
+        let agent = &st.subagents[0];
+        assert_eq!(agent.last_seen, None);
+        assert_eq!(agent.last_seen_at(), agent.since);
+        assert!(st.blocked_by.is_none());
+
+        let just_written = Subagent {
+            id: "a2".to_string(),
+            agent_type: None,
+            since: now(),
+            tool: None,
+            last_seen: None,
+        };
+        assert!(
+            now().saturating_sub(just_written.last_seen_at()) <= 1,
+            "a record that has said nothing yet is as old as the record, not 55 years"
+        );
+    }
+
     #[test]
     fn urgency_orders_blocked_above_waiting() {
         assert!(Status::Blocked.urgency() > Status::Waiting.urgency());
@@ -526,6 +574,8 @@ mod tests {
                 id: id.to_string(),
                 agent_type: None,
                 since: 0,
+                tool: None,
+                last_seen: None,
             });
             save_in(dir, &st)
         })
