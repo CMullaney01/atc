@@ -195,32 +195,51 @@ fn cmd_hook(args: &[String]) {
     }
     let input = parse_payload(event, &raw);
 
-    let prev = state::load(&pane_id);
-    let was = prev.as_ref().map(|p| (p.status, p.stale));
-    match hook::apply(event, kind, &input, &pane_id, prev) {
-        Outcome::Update(mut st) => {
-            st.source = tool.id().to_string();
-            if let Err(e) = state::save(&st) {
-                log(&format!("could not save state for {pane_id}: {e}"));
+    let wrote = state::with_lock(&state::dir(), &pane_id, |dir| {
+        let prev = state::load_in(dir, &pane_id);
+        let was = prev.as_ref().map(|p| (p.status, p.stale));
+        match hook::apply(event, kind, &input, &pane_id, prev) {
+            Outcome::Update(mut st) => {
+                st.source = tool.id().to_string();
+                state::save_in(dir, &st)?;
+                // Tool events fire constantly; only touch tmux when what the
+                // bar actually draws has changed.
+                Ok(if was == Some((st.status, st.stale)) {
+                    Announce::Nothing
+                } else {
+                    Announce::Status(st.status)
+                })
             }
-            // Tool events fire constantly; only touch tmux when what the bar
-            // actually draws has changed.
-            if was != Some((st.status, st.stale)) {
-                tmux::set_pane_option(&pane_id, "@atc_state", st.status.label());
-                refresh_window_for(&pane_id);
-                tmux::refresh_client();
-            }
+            Outcome::Remove => state::remove_in(dir, &pane_id).map(|()| Announce::Gone),
+            Outcome::Ignore => Ok(Announce::Nothing),
         }
-        Outcome::Remove => {
-            if let Err(e) = state::remove(&pane_id) {
-                log(&format!("could not clear state for {pane_id}: {e}"));
-            }
+    });
+    match wrote {
+        Ok(Announce::Nothing) => {}
+        Ok(Announce::Status(status)) => {
+            tmux::set_pane_option(&pane_id, "@atc_state", status.label());
+            refresh_window_for(&pane_id);
+            tmux::refresh_client();
+        }
+        Ok(Announce::Gone) => {
             tmux::unset_pane_option(&pane_id, "@atc_state");
             refresh_window_for(&pane_id);
             tmux::refresh_client();
         }
-        Outcome::Ignore => {}
+        Err(e) => log(&format!(
+            "{event} for {pane_id} dropped, {:?}: {e}",
+            e.failure_class()
+        )),
     }
+}
+
+/// What the fleet row needs doing once the pane file is written. tmux is never
+/// called while the pane's lock is held, because every other writer for that
+/// pane is waiting on it.
+enum Announce {
+    Nothing,
+    Status(Status),
+    Gone,
 }
 
 /// Window-level glyphs are read straight out of `@atc_win` by the status
@@ -392,21 +411,24 @@ fn cmd_state(args: &[String]) {
         std::process::exit(1);
     };
 
-    let mut st = state::load(&pane_id).unwrap_or_else(|| PaneState::new(&pane_id));
-    if st.status != status {
-        st.since = state::now();
-        st.stale = false;
-    }
-    st.status = status;
-    st.source = "manual".to_string();
-    if let Some(t) = flag(args, "--title") {
-        st.title = Some(t.to_string());
-    }
-    if let Err(e) = state::save(&st) {
+    let wrote = state::with_lock(&state::dir(), &pane_id, |dir| {
+        let mut st = state::load_in(dir, &pane_id).unwrap_or_else(|| PaneState::new(&pane_id));
+        if st.status != status {
+            st.since = state::now();
+            st.stale = false;
+        }
+        st.status = status;
+        st.source = "manual".to_string();
+        if let Some(t) = flag(args, "--title") {
+            st.title = Some(t.to_string());
+        }
+        state::save_in(dir, &st)
+    });
+    if let Err(e) = wrote {
         eprintln!("atc state: {e}");
         std::process::exit(1);
     }
-    tmux::set_pane_option(&pane_id, "@atc_state", st.status.label());
+    tmux::set_pane_option(&pane_id, "@atc_state", status.label());
     refresh_window_for(&pane_id);
     tmux::refresh_client();
 }
@@ -417,14 +439,17 @@ fn cmd_seen(args: &[String]) {
     let Some(pane_id) = args.first() else {
         return;
     };
-    let Some(mut st) = state::load(pane_id) else {
-        return;
-    };
-    if !st.stale {
-        return;
-    }
-    st.stale = false;
-    if state::save(&st).is_ok() {
+    let cleared = state::with_lock(&state::dir(), pane_id, |dir| {
+        let Some(mut st) = state::load_in(dir, pane_id) else {
+            return Ok(false);
+        };
+        if !st.stale {
+            return Ok(false);
+        }
+        st.stale = false;
+        state::save_in(dir, &st).map(|()| true)
+    });
+    if matches!(cleared, Ok(true)) {
         refresh_window_for(pane_id);
         tmux::refresh_client();
     }
