@@ -11,6 +11,7 @@
 mod agent;
 mod bar;
 mod doctor;
+mod flight;
 mod hook;
 mod pane;
 mod process;

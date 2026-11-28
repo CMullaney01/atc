@@ -1,9 +1,6 @@
 //! Finds and reads one SuperRex store file: the snapshot of what a session has
 //! built. The only code here that knows another tool's layout, and the only
 //! place a string from that file is made safe to put on a screen.
-// Nothing outside this module's own tests reads a snapshot until the join that
-// consumes one lands, so the whole surface would otherwise read as dead code.
-#![allow(dead_code)]
 mod find;
 mod parse;
 mod snapshot;
