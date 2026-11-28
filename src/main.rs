@@ -302,14 +302,9 @@ fn cmd_sync() {
 }
 
 fn cmd_bar(args: &[String]) {
-    let opts = bar::RowOpts {
-        scope: if args.iter().any(|a| a == "--all") {
-            bar::Scope::Everything
-        } else {
-            bar::Scope::AiOnly
-        },
-        paint: bar::Paint::from_tmux(),
-    };
+    // Both of the row's options come out of one tmux call, because a key at a
+    // time costs a subprocess each and tmux draws this every couple of seconds.
+    let options = tmux::global_options();
     let session = args
         .iter()
         .find(|a| !a.starts_with("--") && !a.is_empty())
@@ -317,6 +312,15 @@ fn cmd_bar(args: &[String]) {
         .or_else(tmux::current_session);
     let states = state::all();
     let panes = tmux::list_panes();
+    let opts = bar::RowOpts {
+        scope: if args.iter().any(|a| a == "--all") {
+            bar::Scope::Everything
+        } else {
+            bar::Scope::AiOnly
+        },
+        paint: bar::Paint::from_option(options.get("@atc_colour").map(String::as_str)),
+        flights: bar::flights_on(&options).then(|| flight::for_fleet(&states, &panes)),
+    };
     let inv = bar::inventory(&states, &panes);
     println!("{}", bar::render(&inv, session.as_deref(), opts));
 }
