@@ -1,5 +1,13 @@
 //! Every atc subcommand. The hook subcommand is the one that matters: it runs
 //! inside a live coding session, so it must never fail in a way the user sees.
+//!
+//! Priorities, in order: correctness (never say a session wants you when it does
+//! not, or stay quiet about one that does), ease of operation (the row and the
+//! popup read at a glance), extensibility (more sources of state about one
+//! session: more agent CLIs, the SuperRex store).
+//! Never: report a pane's state from a source that is not that pane's own
+//! session.
+//! Never: let the hook path fail in a way the session's user sees.
 mod agent;
 mod bar;
 mod doctor;
