@@ -5,10 +5,11 @@ mod find;
 mod parse;
 mod snapshot;
 
+pub(crate) use find::repo_of;
 pub(crate) use snapshot::{Job, Route, Run, Snapshot, StoreError};
 
 use crate::state::PaneState;
-use find::{is_session_id, repo_of, store_file, walk_up};
+use find::{is_session_id, store_file, walk_up};
 use parse::parse;
 use std::fs;
 use std::path::{Path, PathBuf};

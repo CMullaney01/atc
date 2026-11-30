@@ -47,7 +47,7 @@ pub(super) fn walk_up(cwd: &Path, session_id: &str) -> Option<PathBuf> {
     None
 }
 
-pub(super) fn repo_of(cwd: &Path) -> Option<PathBuf> {
+pub(crate) fn repo_of(cwd: &Path) -> Option<PathBuf> {
     let out = Command::new("git")
         .arg("-C")
         .arg(cwd)

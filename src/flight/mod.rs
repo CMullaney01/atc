@@ -1,21 +1,24 @@
 //! Joins what a pane's own hook events know to what the SuperRex store knows,
 //! and answers with the flight every surface draws: one leader pane with the
 //! jobs and agents under it. Reads no file and never moves a pane's status.
-// The row, the popup, `atc status` and `atc doctor` each take a flight, and
-// none of them has been taught to yet, so the whole surface would otherwise
-// read as dead code.
-#![allow(dead_code)]
+#[cfg(test)]
+mod fitness;
 mod job;
+mod output;
 mod row;
 #[cfg(test)]
 mod scenarios;
+#[cfg(test)]
+mod surfaces;
 
 pub(crate) use job::JobBlock;
+pub(crate) use output::{fenced, json, lines};
 pub(crate) use row::{ConfirmedBy, Row};
 
 use crate::rex::{self, Snapshot, StoreError};
 use crate::state::{FailureClass, PaneState};
 use crate::tmux::PaneInfo;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -219,28 +222,57 @@ pub(crate) fn of(pane: &PaneState, snapshot: Result<&Snapshot, &StoreError>) -> 
 /// source of truth, as it is everywhere else, so state a pane has outlived
 /// cannot produce a flight for a pane that is gone.
 pub(crate) fn for_fleet(states: &[PaneState], panes: &[PaneInfo]) -> HashMap<String, Flight> {
+    for_fleet_with(states, panes, &rex::repo_of)
+}
+
+/// The same, with the repository lookup handed in, which is how a test counts
+/// the lookups a fleet costs.
+pub(crate) fn for_fleet_with(
+    states: &[PaneState],
+    panes: &[PaneInfo],
+    repo_root: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> HashMap<String, Flight> {
     let live: HashMap<&str, &str> = panes
         .iter()
         .map(|info| (info.pane_id.as_str(), info.path.as_str()))
         .collect();
+    // The lookup runs git, and every pane of one worktree asks about the same
+    // directory, so a directory is asked about once however many panes sit in
+    // it. Nothing is kept once this call returns.
+    let answered: RefCell<HashMap<PathBuf, Option<PathBuf>>> = RefCell::new(HashMap::new());
+    let once = |dir: &Path| {
+        if let Some(known) = answered.borrow().get(dir) {
+            return known.clone();
+        }
+        let found = repo_root(dir);
+        answered
+            .borrow_mut()
+            .insert(dir.to_path_buf(), found.clone());
+        found
+    };
     states
         .iter()
         .filter_map(|pane| {
             let path = live.get(pane.pane_id.as_str())?;
             let dir = pane.cwd.as_deref().unwrap_or(path);
-            let snapshot = read(pane, states, Path::new(dir));
+            let snapshot = read(pane, states, Path::new(dir), &once);
             Some((pane.pane_id.clone(), of(pane, snapshot.as_ref())))
         })
         .collect()
 }
 
-fn read(pane: &PaneState, fleet: &[PaneState], dir: &Path) -> Result<Snapshot, StoreError> {
+fn read(
+    pane: &PaneState,
+    fleet: &[PaneState],
+    dir: &Path,
+    repo_root: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> Result<Snapshot, StoreError> {
     let session = pane.session_id.clone().unwrap_or_default();
     if session.is_empty() {
         return Err(StoreError::Absent { session });
     }
     rex::claim(pane, fleet)?;
-    rex::snapshot_for(dir, &session)
+    rex::snapshot_with(dir, &session, repo_root)
 }
 
 fn store_of(pane: &PaneState, snapshot: &Snapshot) -> Store {

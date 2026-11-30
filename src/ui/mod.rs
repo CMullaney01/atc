@@ -7,7 +7,7 @@ mod draw;
 mod fixtures;
 mod flights;
 mod keys;
-mod rows;
+pub(crate) mod rows;
 #[cfg(test)]
 mod scenarios;
 

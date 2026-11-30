@@ -60,8 +60,9 @@ dismisses it.
 
 ![The command center: every AI session, worst first, with a live preview](docs/img/popup.png)
 
-It holds **two lists**, and `tab` swaps between them. They answer different
-questions, which is why neither is the other with a filter on it.
+It holds **three lists**. `tab` swaps the two everyday ones and `f` opens the
+third; from there `f` or `tab` takes you back to whichever you came from. They
+answer different questions, which is why none is another with a filter on it.
 
 The **agent list** is what opens, because clearing approvals is why you
 pressed the key. Every AI session, flat, worst first — blocked at the top,
@@ -121,9 +122,56 @@ in the agent list — the cursor takes whatever most wants you instead.
 ![After jumping: now in the review window, with the blocked codex session](docs/img/jumped.png)
 
 `⑂` rows are the subagents running under a session, with how long each has
-been going. They live in the tree, where the question is what is going on.
-They aren't panes, so `j`/`k` step over them and `enter`, `p` and `x` never
-land on one — which is also why the agent list leaves them out entirely.
+been going, what each was last doing, and — when the session has a flight — the
+role, the task and the cost the store knows for it. They live in the tree,
+where the question is what is going on. They aren't panes, so `j`/`k` step over
+them and `enter`, `p` and `x` never land on one — which is also why the agent
+list leaves them out entirely.
+
+## Flights
+
+A **flight** is one leader pane together with the work running under it: a
+Claude session driving [SuperRex](https://crates.io/crates/super-rex) starts
+sub-agents inside its own pane, and that tree is not something a pane's own
+hooks can describe. SuperRex already writes it down — for every run its parent,
+depth, role, model, state and cost, and for every job its status and spend — so
+atc reads that file and joins it to the pane. Read-only: nothing is written
+back, and **a flight never moves a pane's status**, which stays what the
+session's own hooks said.
+
+`f` opens the flights list: one line per leader, then a block per job with the
+agents under it, indented by depth, open ones first and at most five finished
+before a `+ N more done`. Only the leader rows are selectable, because a run
+has no tmux address — `enter`, `i`, `p` and `x` all go to the leader that owns
+it. `x` says how many agents go with the pane before it kills it.
+
+`atc bar`, the one-line fleet row, gains **one cell** per leader with agents
+running — a superscript `¹` to `⁹`, or `⁺` at ten or more. One cell at any
+count, never more, because the row's job is to show which session wants you.
+An old snapshot does not withhold it: a run that is open is open whatever the
+file's age. To turn it off:
+
+```sh
+set -g @atc_flight off
+```
+
+**The per-window glyphs carry status only.** The `◐●!` inside each window name
+come from `@atc_win`, which the hook path writes, and they are deliberately not
+given the count: a flight is read from disk when something asks for the fleet,
+and the window option is written when a hook fires. So the count is on `atc
+bar`'s row and in `atc status`, and the window names stay exactly what they
+were.
+
+A pane in a repo with no SuperRex store is not a flight and says nothing about
+it anywhere — no line, no cell, no message. Most panes are not flights.
+
+The store is another tool's file, read tolerantly: atc takes the handful of
+fields it needs, ignores the rest, and never refuses a snapshot for carrying a
+version it has not seen. Every string out of it is first-lined, cropped and
+stripped of control characters before it is drawn, and in `atc ask` it is
+fenced and labelled as session data, because that one goes to a model.
+`atc doctor` reports, per pane, whether a store resolved, how it was found and
+whether the session matched.
 
 ## States
 
@@ -144,8 +192,11 @@ flight, so a session that will wake itself isn't reported as wanting you, and
 the `⑂` rows under it stay where they are.
 
 What a subagent does says nothing about whether the session wants you, so none
-of it moves the glyph. The exception is a permission prompt: it's asked of you
-whichever agent raised it, so it blocks the pane like any other.
+of it moves the glyph. Its tool calls are still recorded, against that agent's
+own record rather than the pane's, so a `⑂` row can say what it is doing now
+and when it was last heard from. The exception is a permission prompt: it's
+asked of you whichever agent raised it, so it blocks the pane like any other —
+and the row for the agent that asked is the one marked.
 
 `Notification` is deliberately **not** the primary signal: its
 `permission_prompt` matcher fires ~6s after the prompt appears and
@@ -303,9 +354,13 @@ atc state waiting
 ```
 
 `atc status --json` exposes the whole fleet, which is also how a "manager"
-session can reason about it:
+session can reason about it. Every pane carries a `flight` object: whether a
+store is bound and why not, where it was found and how old it is, each job with
+both its derived and its stored status, and each run with its parent, depth,
+state, which source stands behind it, and what it has spent.
 
 ```sh
+atc status --json | jq '.panes[] | select(.flight.bound) | .flight.open_runs'
 atc ask "which session has been waiting longest, and what did it last say?"
 ```
 

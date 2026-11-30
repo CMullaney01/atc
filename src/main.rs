@@ -34,7 +34,7 @@ usage:
   atc bar [session] [--all]             render the fleet status row
   atc status [--json]                   report every tracked session
   atc state <status> [--title <t>]      report state for the current pane by hand
-  atc ui                                open the command center
+  atc ui                                open the command center (f for flights)
   atc sync                              refresh every window's glyphs (tmux runs this)
   atc seen <pane-id>                    drop a pane's escalation flag
   atc doctor                            check the installation
@@ -42,6 +42,7 @@ usage:
   atc ask <question>                    ask Claude about the current fleet
 
 states: idle working waiting blocked error
+tmux options: @atc_colour off, @atc_flight off
 ";
 
 fn main() {
@@ -329,89 +330,96 @@ fn cmd_status(args: &[String]) {
     let states = state::all();
     let panes = tmux::list_panes();
     let inv = bar::inventory(&states, &panes);
+    let flights = flight::for_fleet(&states, &panes);
 
     if args.iter().any(|a| a == "--json") {
-        print_status_json(&inv);
+        print_status_json(&inv, &flights);
     } else {
-        print_status_tree(&inv);
+        print_status_tree(&inv, &flights);
     }
 }
 
-/// Everything atc knows, for a manager session to reason over.
-fn print_status_json(inv: &[bar::Entry]) {
+type Flights = std::collections::HashMap<String, flight::Flight>;
+
+fn print_status_json(inv: &[bar::Entry], flights: &Flights) {
+    let doc = status_json(inv, flights);
+    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+}
+
+fn print_status_tree(inv: &[bar::Entry], flights: &Flights) {
+    println!("{}", status_lines(inv, flights).join("\n"));
+}
+
+/// Everything atc knows, for a manager session to reason over. Handed back
+/// rather than printed, so that what a reader outside atc gets can be asserted.
+pub(crate) fn status_json(inv: &[bar::Entry], flights: &Flights) -> serde_json::Value {
     let rows: Vec<serde_json::Value> = inv
         .iter()
         .map(|e| {
             serde_json::json!({
-                "pane_id": e.info.pane_id,
-                "session": e.info.session,
-                "window": e.info.window_index,
-                "pane": e.info.pane_index,
+                "pane_id": e.info.pane_id, "session": e.info.session, "kind": e.kind.label(),
+                "window": e.info.window_index, "pane": e.info.pane_index, "stale": e.stale(),
                 "address": format!("{}:{}", e.info.session, e.info.address()),
-                "window_name": e.info.window_name,
-                "kind": e.kind.label(),
-                "command": e.info.command,
-                "status": e.status().map(|s| s.label()),
-                "source": e.state.map(|s| s.source.clone()),
-                "detected": e.tool().map(|t| t.id()),
-                "subagents": e.subagents().iter().map(|a| serde_json::json!({
-                    "type": a.label(),
-                    "age_secs": a.age_secs(),
-                })).collect::<Vec<_>>(),
-                "stale": e.stale(),
-                "age_secs": e.state.map(|s| s.age_secs()),
-                "title": e.title(),
+                "window_name": e.info.window_name, "command": e.info.command,
+                "status": e.status().map(|s| s.label()), "title": e.title(),
+                "source": e.state.map(|s| s.source.clone()), "detected": e.tool().map(|t| t.id()),
+                "age_secs": e.state.map(|s| s.age_secs()), "tool": e.state.and_then(|s| s.tool.clone()),
                 "cwd": e.state.and_then(|s| s.cwd.clone()).unwrap_or_else(|| e.info.path.clone()),
-                "tool": e.state.and_then(|s| s.tool.clone()),
                 "last_message": e.state.and_then(|s| s.last_message.clone()),
+                "subagents": e.subagents().iter().map(|a| serde_json::json!({
+                    "type": a.label(), "age_secs": a.age_secs(), "tool": a.tool,
+                    "last_seen_secs": state::now().saturating_sub(a.last_seen_at()),
+                })).collect::<Vec<_>>(),
+                "flight": flights.get(&e.info.pane_id).map(flight::json),
             })
         })
         .collect();
-    let doc = serde_json::json!({ "panes": rows });
-    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    serde_json::json!({ "panes": rows })
 }
 
-/// The same tree the popup draws, for a terminal.
-fn print_status_tree(inv: &[bar::Entry]) {
-    if inv.iter().all(|e| !e.kind.is_ai()) {
-        println!("no AI sessions");
-    }
+/// The same tree the popup draws, for a terminal, as the lines of it.
+pub(crate) fn status_lines(inv: &[bar::Entry], flights: &Flights) -> Vec<String> {
+    let mut out = Vec::new();
+    out.extend(
+        inv.iter()
+            .all(|e| !e.kind.is_ai())
+            .then(|| "no AI sessions".to_string()),
+    );
     for row in bar::tree(inv) {
         match row {
-            bar::TreeRow::Session(name) => println!("{name}"),
-            bar::TreeRow::Window { index, name } => println!("  {index} {name}"),
-            bar::TreeRow::Pane(i) => print_status_pane(&inv[i]),
+            bar::TreeRow::Session(name) => out.push(name),
+            bar::TreeRow::Window { index, name } => out.push(format!("  {index} {name}")),
+            bar::TreeRow::Pane(i) => pane_lines(&inv[i], flights, &mut out),
         }
     }
+    out
 }
 
 /// One pane, with whatever detail it has under it.
-fn print_status_pane(e: &bar::Entry) {
-    println!(
-        "    {} {:<24} {:<11} {:>5}  {}{}",
+fn pane_lines(e: &bar::Entry, flights: &Flights, out: &mut Vec<String>) {
+    let age = e
+        .state
+        .map_or_else(|| "-".to_string(), |s| state::fmt_age(s.age_secs()));
+    let status = e.status().map_or_else(|| e.kind.label(), |s| s.label());
+    out.push(format!(
+        "    {} {:<24} {status:<11} {age:>5}  {}{}",
         e.glyph(),
         truncate(&e.title(), 24),
-        e.status()
-            .map(|s| s.label())
-            .unwrap_or_else(|| e.kind.label()),
-        e.state
-            .map(|s| state::fmt_age(s.age_secs()))
-            .unwrap_or_else(|| "-".to_string()),
         e.info.address(),
         if e.stale() { "  (stale)" } else { "" },
-    );
+    ));
     for a in e.subagents() {
-        println!(
-            "        ⑂ {:<22} {:>5}",
-            a.label(),
-            state::fmt_age(a.age_secs())
-        );
+        let seen = state::fmt_age(a.age_secs());
+        out.push(format!("        \u{2442} {:<22} {seen:>5}", a.label()));
     }
     if let Some(tool) = e.state.and_then(|s| s.tool.as_ref()) {
-        println!("        tool: {tool}");
+        out.push(format!("        tool: {tool}"));
     }
     if let Some(msg) = e.state.and_then(|s| s.last_message.as_ref()) {
-        println!("        {}", truncate(msg, 68));
+        out.push(format!("        {}", truncate(msg, 68)));
+    }
+    if let Some(flight) = flights.get(&e.info.pane_id) {
+        out.extend(flight::lines(flight).iter().map(|l| format!("        {l}")));
     }
 }
 
@@ -482,6 +490,7 @@ fn cmd_ask(args: &[String]) {
     let states = state::all();
     let panes = tmux::list_panes();
     let inv = bar::inventory(&states, &panes);
+    let flights = flight::for_fleet(&states, &panes);
 
     let mut fleet = String::new();
     for e in inv.iter().filter(|e| e.kind.is_ai()) {
@@ -505,8 +514,10 @@ fn cmd_ask(args: &[String]) {
     }
 
     let prompt = format!(
-        "These are my current AI coding sessions in tmux:\n\n{fleet}\nQuestion: {question}\n\n\
-         Answer briefly, and name the tmux address of any session I should go to."
+        "These are my current AI coding sessions in tmux:\n\n{fleet}\n{}\
+         Question: {question}\n\n\
+         Answer briefly, and name the tmux address of any session I should go to.",
+        flight::fenced(inv.iter().filter_map(|e| flights.get(&e.info.pane_id)))
     );
     let status = std::process::Command::new("claude")
         .arg("-p")
