@@ -1,8 +1,10 @@
 //! Everything the popup paints: the list of sessions, the live screen of the
 //! one under the cursor, and the footer that says what the keys mean right now.
+use super::flights;
 use super::keys::Mode;
-use super::rows::{row_of, scroll_offset, Item, Row, View};
-use crate::state::{self, Subagent};
+use super::rows::{crop, row_of, scroll_offset, selectable, FlightLine, Item, Row, Tone, View};
+use crate::flight::Flight;
+use crate::state;
 use crate::tmux;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -110,7 +112,15 @@ fn item_line(item: &Item, chosen: bool) -> Line<'static> {
     ])
 }
 
-fn subagent_line(agent: &Subagent) -> Line<'static> {
+/// One of a pane's own agent records, with whatever the store can add to it.
+/// The pane's events are the only thing that says the agent exists; a bound
+/// store is the only thing that says what it is for and what it has cost.
+fn subagent_line(item: &Item, at: usize) -> Line<'static> {
+    let agent = &item.subagents[at];
+    let detail = item
+        .agent_detail(&agent.id)
+        .map(flights::agent_detail)
+        .unwrap_or_default();
     Line::from(vec![
         Span::raw("         "),
         Span::styled("⑂ ", Style::default().fg(Color::Indexed(109))),
@@ -122,7 +132,21 @@ fn subagent_line(agent: &Subagent) -> Line<'static> {
             format!("{:>5}", state::fmt_age(agent.age_secs())),
             Style::default().fg(Color::Indexed(244)),
         ),
+        Span::styled(detail, Style::default().fg(Color::Indexed(244))),
     ])
+}
+
+fn flight_line(line: &FlightLine) -> Line<'static> {
+    let colour = match line.tone {
+        Tone::Heading => Color::Indexed(250),
+        Tone::Agent => Color::Indexed(109),
+        Tone::Aside => Color::Indexed(244),
+    };
+    let mut style = Style::default().fg(colour);
+    if line.tone == Tone::Heading {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    Line::from(Span::styled(line.text.clone(), style))
 }
 
 pub(super) struct Frame<'a> {
@@ -131,6 +155,9 @@ pub(super) struct Frame<'a> {
     pub(super) chosen: Option<usize>,
     pub(super) ai_count: usize,
     pub(super) view: View,
+    /// Where `tab` goes from here, so the key is named for where it takes you
+    /// rather than for what it does.
+    pub(super) tab_to: View,
     pub(super) mode: &'a Mode,
     pub(super) preview: &'a Preview,
 }
@@ -159,7 +186,8 @@ fn list_lines<'a>(v: &'a Frame, offset: usize, list_height: usize) -> Vec<Line<'
                 Style::default().fg(Color::Indexed(240)),
             )),
             Row::Pane(i) => item_line(&v.items[*i], v.chosen == Some(*i)),
-            Row::Subagent { parent, agent } => subagent_line(&v.items[*parent].subagents[*agent]),
+            Row::Subagent { parent, agent } => subagent_line(&v.items[*parent], *agent),
+            Row::Flight(line) => flight_line(line),
         });
     }
     lines
@@ -181,26 +209,33 @@ pub(super) fn draw(f: &mut ratatui::Frame, v: &Frame, offset: usize) -> usize {
 
     let lines = list_lines(v, offset, list_height);
 
-    let needs_you = v.items.iter().filter(|i| i.needs_you()).count();
-    let title = match v.view {
-        View::Agents => format!(
-            " atc — {} session(s), {needs_you} need you — agents ",
-            v.ai_count
-        ),
-        View::Tree => format!(
-            " atc — {} session(s), {needs_you} need you — {} pane(s) ",
-            v.ai_count,
-            v.items.len()
-        ),
-    };
     f.render_widget(
-        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title)),
+        Paragraph::new(lines).block(Block::default().borders(Borders::ALL).title(title(v))),
         split[0],
     );
 
     draw_preview(f, v, split[1]);
     draw_footer(f, v, outer[1]);
     offset
+}
+
+/// What the list is called, and the two counts the README makes a promise
+/// about: the sessions on show, and how many of them want you. The second is
+/// counted over the rows the cursor can land on, so `2 need you` means `n`
+/// visits two whichever list is up.
+pub(super) fn title(v: &Frame) -> String {
+    let pick = selectable(v.rows);
+    let needs_you = pick.iter().filter(|i| v.items[**i].needs_you()).count();
+    let head = format!(" atc — {} session(s), {needs_you} need you", v.ai_count);
+    match v.view {
+        View::Agents => format!("{head} — agents "),
+        View::Tree => format!("{head} — {} pane(s) ", v.items.len()),
+        View::Flights => format!(
+            "{head} — {} flight(s), {} agent(s) open ",
+            pick.len(),
+            flights::open_runs(v.items)
+        ),
+    }
 }
 
 fn draw_preview(f: &mut ratatui::Frame, v: &Frame, area: ratatui::layout::Rect) {
@@ -245,13 +280,15 @@ fn draw_footer(f: &mut ratatui::Frame, v: &Frame, area: ratatui::layout::Rect) {
             Span::raw(" prompt   "),
             key("x"),
             Span::raw(" kill   "),
+            key("f"),
+            Span::raw(match v.view {
+                View::Flights => " back   ",
+                _ => " flights   ",
+            }),
             key("tab"),
             // Named for where it takes you, not for what it does, so the way
             // back is on the screen you would be looking for it from.
-            Span::raw(match v.view {
-                View::Agents => " all panes   ",
-                View::Tree => " agents   ",
-            }),
+            Span::raw(format!(" {}   ", v.tab_to.label())),
             key("r"),
             Span::raw(" refresh   "),
             key("q"),
@@ -263,10 +300,7 @@ fn draw_footer(f: &mut ratatui::Frame, v: &Frame, area: ratatui::layout::Rect) {
             Span::styled("▏", Style::default().fg(Color::Indexed(208))),
         ]),
         Mode::ConfirmKill => Line::from(Span::styled(
-            format!(
-                " kill {}?  y / any other key to cancel",
-                v.chosen.map(|i| v.items[i].address.as_str()).unwrap_or("")
-            ),
+            confirm_kill(v.chosen.map(|i| &v.items[i])),
             Style::default().fg(Color::Indexed(196)),
         )),
         // Named from the pane being driven rather than from the cursor: they
@@ -290,22 +324,34 @@ fn draw_footer(f: &mut ratatui::Frame, v: &Frame, area: ratatui::layout::Rect) {
     );
 }
 
+/// Killing a leader takes every agent under it, which is the one thing about
+/// this key a person cannot see from the row it is pressed on. A count the
+/// store can no longer stand behind is given as the last one it knew.
+pub(super) fn confirm_kill(chosen: Option<&Item>) -> String {
+    let tail = "?  y / any other key to cancel";
+    let Some(item) = chosen else {
+        return format!(" kill {tail}");
+    };
+    let flight = item.flight();
+    let agents = flight.map_or(0, Flight::open_runs);
+    if agents == 0 {
+        return format!(" kill {}{tail}", item.address);
+    }
+    let plural = if agents == 1 { "agent" } else { "agents" };
+    let known = if flight.is_some_and(Flight::liveness_trusted) {
+        ""
+    } else {
+        " (last known)"
+    };
+    format!(" kill {} and {agents} {plural}{known}{tail}", item.address)
+}
+
 fn address_of<'a>(items: &'a [Item], pane_id: &'a str) -> &'a str {
     items
         .iter()
         .find(|item| item.pane_id == pane_id)
         .map(|item| item.address.as_str())
         .unwrap_or(pane_id)
-}
-
-fn crop(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    s.chars()
-        .take(max.saturating_sub(1))
-        .chain("…".chars())
-        .collect()
 }
 
 #[cfg(test)]

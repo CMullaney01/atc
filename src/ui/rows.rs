@@ -1,31 +1,36 @@
 //! The fleet turned into the lines a list is made of, and the numbers that
 //! decide which of those lines are on the screen.
+use super::flights::flight_rows;
 use crate::agent::Tool;
 use crate::bar::TreeRow;
+use crate::flight::{self, Flight};
 use crate::pane::Kind;
 use crate::state::{self, Status, Subagent};
 use crate::{bar, tmux};
 use ratatui::style::Color;
 use std::collections::HashMap;
 
-pub(super) struct Item {
-    pub(super) pane_id: String,
-    pub(super) session: String,
-    pub(super) window_index: u32,
-    pub(super) address: String,
-    pub(super) title: String,
-    pub(super) kind: Kind,
-    pub(super) status: Option<Status>,
-    pub(super) stale: bool,
-    pub(super) age: Option<u64>,
-    pub(super) repo: Option<String>,
-    pub(super) active: bool,
-    pub(super) subagents: Vec<Subagent>,
-    pub(super) tool: Option<Tool>,
+pub(crate) struct Item {
+    pub(crate) pane_id: String,
+    pub(crate) session: String,
+    pub(crate) window_index: u32,
+    pub(crate) address: String,
+    pub(crate) title: String,
+    pub(crate) kind: Kind,
+    pub(crate) status: Option<Status>,
+    pub(crate) stale: bool,
+    pub(crate) age: Option<u64>,
+    pub(crate) repo: Option<String>,
+    pub(crate) active: bool,
+    pub(crate) subagents: Vec<Subagent>,
+    pub(crate) tool: Option<Tool>,
+    /// What the SuperRex store says this session has built, read once per
+    /// reload beside the pane state it is joined to.
+    pub(crate) flight: Option<Flight>,
 }
 
 impl Item {
-    pub(super) fn urgency(&self) -> u8 {
+    pub(crate) fn urgency(&self) -> u8 {
         self.status.map(Status::urgency).unwrap_or(0)
     }
 
@@ -35,7 +40,7 @@ impl Item {
     /// The count in the title, where the cursor opens and what `n` walks all
     /// ask this, so they cannot come to different answers about how many
     /// sessions want you.
-    pub(super) fn needs_you(&self) -> bool {
+    pub(crate) fn needs_you(&self) -> bool {
         self.kind.is_ai()
             && matches!(
                 self.status,
@@ -43,14 +48,14 @@ impl Item {
             )
     }
 
-    pub(super) fn glyph(&self) -> &'static str {
+    pub(crate) fn glyph(&self) -> &'static str {
         match self.status {
             Some(s) => s.glyph(),
             None => self.kind.glyph(),
         }
     }
 
-    pub(super) fn colour(&self) -> Color {
+    pub(crate) fn colour(&self) -> Color {
         match self.status {
             Some(Status::Idle) => Color::Indexed(244),
             Some(Status::Working) => Color::Indexed(75),
@@ -64,55 +69,117 @@ impl Item {
         }
     }
 
-    pub(super) fn state_label(&self) -> &'static str {
+    pub(crate) fn state_label(&self) -> &'static str {
         match self.status {
             Some(s) => s.label(),
             None => self.kind.label(),
         }
     }
 
-    pub(super) fn age_label(&self) -> String {
+    pub(crate) fn age_label(&self) -> String {
         match self.age {
             Some(secs) => state::fmt_age(secs),
             None => "-".to_string(),
         }
     }
+
+    /// This pane's flight, when there is anything of it to draw. A store that
+    /// resolved counts even with no job in it; so does a pane whose own events
+    /// left agents behind with no store at all.
+    pub(crate) fn flight(&self) -> Option<&Flight> {
+        let flight = self.flight.as_ref()?;
+        let worth_drawing = flight.bound() || flight.jobs.iter().any(|job| !job.rows.is_empty());
+        worth_drawing.then_some(flight)
+    }
+
+    /// What the store says about one of this pane's own agent records. The
+    /// pane's events say an agent exists; only the store says what it is for
+    /// and what it has cost.
+    pub(crate) fn agent_detail(&self, id: &str) -> Option<&flight::Row> {
+        let flight = self.flight.as_ref()?;
+        if !flight.bound() {
+            return None;
+        }
+        flight.rows().find(|row| row.id == id)
+    }
 }
 
-/// Which of the two lists the popup is showing.
+/// Which list the popup is showing.
 ///
-/// They answer different questions, which is why neither can be the other
-/// with a filter on it: the tree is where a pane *is*, laid out the way tmux
-/// holds it, and the agent list is what wants *you*, worst first.
+/// They answer different questions, which is why none can be another with a
+/// filter on it: the tree is where a pane *is*, laid out the way tmux holds
+/// it, the agent list is what wants *you*, worst first, and the flights list
+/// is what the agents under a leader are doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum View {
+pub(crate) enum View {
     Agents,
     Tree,
+    Flights,
 }
 
 impl View {
-    pub(super) fn other(self) -> Self {
+    /// The other of the two everyday lists. The flights list is not one of
+    /// them: it is left by the list it was opened from, which the popup
+    /// remembers for itself.
+    pub(crate) fn pair(self) -> Option<Self> {
         match self {
-            View::Agents => View::Tree,
-            View::Tree => View::Agents,
+            View::Agents => Some(View::Tree),
+            View::Tree => Some(View::Agents),
+            View::Flights => None,
+        }
+    }
+
+    /// What this list is called where a key is named for where it takes you.
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            View::Agents => "agents",
+            View::Tree => "all panes",
+            View::Flights => "flights",
         }
     }
 }
 
-/// One drawn line. Only `Pane` can be selected — the rest are structure, and a
-/// subagent is not a pane, so jumping to or killing one means nothing.
-pub(super) enum Row {
+/// One drawn line. Only `Pane` can be selected — the rest are structure, and
+/// neither a subagent nor a run is a pane, so jumping to or killing one means
+/// nothing.
+pub(crate) enum Row {
     Session(String),
-    Window { index: u32, name: String },
+    Window {
+        index: u32,
+        name: String,
+    },
     Pane(usize),
-    Subagent { parent: usize, agent: usize },
+    Subagent {
+        parent: usize,
+        agent: usize,
+    },
+    /// A line of a flight, carrying its own text because what it says comes
+    /// from another tool's file rather than from a pane.
+    Flight(FlightLine),
+}
+
+/// One line under a leader in the flights list, already composed and already
+/// narrow enough for the list it goes in.
+pub(crate) struct FlightLine {
+    pub(crate) text: String,
+    pub(crate) tone: Tone,
+}
+
+/// How much of a line's own weight it carries. A job is a heading, an agent is
+/// the content, and everything else is an aside about either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tone {
+    Heading,
+    Agent,
+    Aside,
 }
 
 /// Turns the fleet into drawn lines, in whichever shape the popup is showing.
-pub(super) fn build_rows(items: &[Item], order: &[TreeRow], view: View) -> Vec<Row> {
+pub(crate) fn build_rows(items: &[Item], order: &[TreeRow], view: View) -> Vec<Row> {
     match view {
         View::Agents => agent_rows(items),
         View::Tree => tree_rows(items, order),
+        View::Flights => flight_rows(items),
     }
 }
 
@@ -122,7 +189,7 @@ pub(super) fn build_rows(items: &[Item], order: &[TreeRow], view: View) -> Vec<R
 /// approvals, so every line has to be somewhere `n` can stop and `i` can
 /// drive. The inventory is already sorted by how much each wants you, which
 /// puts blocked at the top and working at the bottom.
-fn agent_rows(items: &[Item]) -> Vec<Row> {
+pub(crate) fn agent_rows(items: &[Item]) -> Vec<Row> {
     items
         .iter()
         .enumerate()
@@ -131,7 +198,7 @@ fn agent_rows(items: &[Item]) -> Vec<Row> {
         .collect()
 }
 
-fn tree_rows(items: &[Item], order: &[TreeRow]) -> Vec<Row> {
+pub(crate) fn tree_rows(items: &[Item], order: &[TreeRow]) -> Vec<Row> {
     let mut out: Vec<Row> = Vec::new();
     for row in order {
         match row {
@@ -155,7 +222,7 @@ fn tree_rows(items: &[Item], order: &[TreeRow]) -> Vec<Row> {
 }
 
 /// The item indices that can be selected, in the order they are drawn.
-pub(super) fn selectable(rows: &[Row]) -> Vec<usize> {
+pub(crate) fn selectable(rows: &[Row]) -> Vec<usize> {
     rows.iter()
         .filter_map(|r| match r {
             Row::Pane(i) => Some(*i),
@@ -166,7 +233,7 @@ pub(super) fn selectable(rows: &[Row]) -> Vec<usize> {
 
 /// Which drawn line the cursor is sitting on, so the viewport can keep it in
 /// view regardless of how much structure is above it.
-pub(super) fn row_of(rows: &[Row], item: Option<usize>) -> usize {
+pub(crate) fn row_of(rows: &[Row], item: Option<usize>) -> usize {
     let Some(item) = item else { return 0 };
     rows.iter()
         .position(|r| matches!(r, Row::Pane(i) if *i == item))
@@ -175,7 +242,7 @@ pub(super) fn row_of(rows: &[Row], item: Option<usize>) -> usize {
 
 /// Scroll only when the chosen row would otherwise fall off an edge, so the
 /// list stays still while you move around inside it.
-pub(super) fn scroll_offset(
+pub(crate) fn scroll_offset(
     total_rows: usize,
     height: usize,
     chosen_row: usize,
@@ -192,6 +259,18 @@ pub(super) fn scroll_offset(
         offset = chosen_row + 1 - height;
     }
     offset.min(furthest)
+}
+
+/// A value narrowed to the room there is for it, with the cut marked so a
+/// reader knows something was taken off.
+pub(crate) fn crop(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars()
+        .take(max.saturating_sub(1))
+        .chain("\u{2026}".chars())
+        .collect()
 }
 
 fn repo_label(cwd: &str, cache: &mut HashMap<String, Option<String>>) -> Option<String> {
@@ -217,11 +296,12 @@ fn repo_label(cwd: &str, cache: &mut HashMap<String, Option<String>>) -> Option<
     label
 }
 
-pub(super) fn snapshot(
+pub(crate) fn snapshot(
     cache: &mut HashMap<String, Option<String>>,
 ) -> (Vec<Item>, Vec<TreeRow>, usize) {
     let states = state::all();
     let panes = tmux::list_panes();
+    let mut flights = flight::for_fleet(&states, &panes);
     let inv = bar::inventory(&states, &panes);
     let order = bar::tree(&inv);
     let ai_count = inv.iter().filter(|e| e.kind.is_ai()).count();
@@ -246,6 +326,7 @@ pub(super) fn snapshot(
             active: e.info.is_current(),
             subagents: e.subagents().to_vec(),
             tool: e.tool(),
+            flight: flights.remove(&e.info.pane_id),
         })
         .collect();
     (items, order, ai_count)
@@ -255,7 +336,7 @@ pub(super) fn snapshot(
 pub(super) mod tests {
     use super::*;
 
-    pub(in crate::ui) fn item(title: &str, kind: Kind, agents: usize) -> Item {
+    pub(crate) fn item(title: &str, kind: Kind, agents: usize) -> Item {
         Item {
             pane_id: format!("%{title}"),
             session: "ws".to_string(),
@@ -268,6 +349,7 @@ pub(super) mod tests {
             age: None,
             repo: None,
             active: false,
+            flight: None,
             tool: matches!(kind, Kind::Session | Kind::Unreported).then_some(Tool::Claude),
             subagents: (0..agents)
                 .map(|i| Subagent {
@@ -281,7 +363,7 @@ pub(super) mod tests {
         }
     }
 
-    pub(in crate::ui) fn order() -> Vec<TreeRow> {
+    pub(crate) fn order() -> Vec<TreeRow> {
         vec![
             TreeRow::Session("ws".to_string()),
             TreeRow::Window {

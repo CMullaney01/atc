@@ -163,6 +163,7 @@ impl Popup {
             KeyCode::Char('g') => self.cursor = 0,
             KeyCode::Char('G') => self.cursor = count.saturating_sub(1),
             KeyCode::Tab => self.switch_view(),
+            KeyCode::Char('f') => self.switch_flights(),
             KeyCode::Char('r') => self.force_reload(),
             KeyCode::Char('p') => {
                 // Only an AI session can take a prompt.

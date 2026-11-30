@@ -3,8 +3,13 @@
 //! read it without going there. It owns the terminal while it is open, so it
 //! puts the screen back before it moves the tmux client.
 mod draw;
+#[cfg(test)]
+mod fixtures;
+mod flights;
 mod keys;
 mod rows;
+#[cfg(test)]
+mod scenarios;
 
 use crate::bar::TreeRow;
 use crate::state::Status;
@@ -45,6 +50,9 @@ struct Popup {
     cursor: usize,
     offset: usize,
     view: View,
+    /// Which of the two everyday lists was last in use, so the flights list
+    /// knows the way back to the one it was opened from.
+    last_pair: View,
     mode: Mode,
     preview: Preview,
     cache: HashMap<String, Option<String>>,
@@ -64,6 +72,7 @@ impl Popup {
             cursor: 0,
             offset: 0,
             view: View::Agents,
+            last_pair: View::Agents,
             mode: Mode::Browse,
             preview: Preview::blank(),
             cache,
@@ -96,18 +105,46 @@ impl Popup {
             .map(|i| self.items[*i].pane_id.clone())
     }
 
-    /// Switches list, keeping hold of the session you were on.
-    ///
-    /// The two lists hold different things, so the pane you were looking at
-    /// may not be in the one you land in — a shell has no row in the agent
-    /// list. Then the cursor goes to whatever most wants you, which is what
-    /// you came to the agent list for anyway.
+    /// Where `tab` goes from here: the other of the two everyday lists, or,
+    /// from the flights list, the one it was opened from.
+    fn tab_destination(&self) -> View {
+        self.view.pair().unwrap_or(self.last_pair)
+    }
+
     fn switch_view(&mut self) {
+        self.go_to(self.tab_destination());
+    }
+
+    /// Opens the flights list, or leaves it again. It has a key of its own
+    /// because `tab` toggling the two everyday lists is a daily gesture, and
+    /// a third stop on it would cost a press every time.
+    fn switch_flights(&mut self) {
+        let next = match self.view {
+            View::Flights => self.last_pair,
+            _ => View::Flights,
+        };
+        self.go_to(next);
+    }
+
+    /// Moves to a list, keeping hold of the session you were on.
+    ///
+    /// The lists hold different things, so the pane you were looking at may
+    /// not be in the one you land in — a shell has no row in the agent list
+    /// and a pane with no agents has none in the flights list. Then the cursor
+    /// goes to whatever most wants you, and failing that to the first row,
+    /// which is what you came to either list for anyway.
+    fn go_to(&mut self, next: View) {
         let was_on = self.selected_pane();
-        self.view = self.view.other();
+        if self.view.pair().is_some() {
+            self.last_pair = self.view;
+        }
+        self.view = next;
         match was_on {
             Some(pane) if self.point_at(&pane) => {}
-            _ => self.point_at_what_most_needs_you(),
+            _ => {
+                self.cursor = 0;
+                self.point_at_what_most_needs_you();
+            }
         }
     }
 
@@ -215,6 +252,7 @@ impl Popup {
             chosen,
             ai_count: self.ai_count,
             view: self.view,
+            tab_to: self.tab_destination(),
             mode: &self.mode,
             preview: &self.preview,
         };
@@ -271,6 +309,7 @@ mod tests {
             cursor: 0,
             offset: 0,
             view: View::Agents,
+            last_pair: View::Agents,
             mode: Mode::Browse,
             preview: Preview::blank(),
             cache: HashMap::new(),
