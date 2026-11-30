@@ -1,11 +1,21 @@
 //! Every atc subcommand. The hook subcommand is the one that matters: it runs
 //! inside a live coding session, so it must never fail in a way the user sees.
+//!
+//! Priorities, in order: correctness (never say a session wants you when it does
+//! not, or stay quiet about one that does), ease of operation (the row and the
+//! popup read at a glance), extensibility (more sources of state about one
+//! session: more agent CLIs, the SuperRex store).
+//! Never: report a pane's state from a source that is not that pane's own
+//! session.
+//! Never: let the hook path fail in a way the session's user sees.
 mod agent;
 mod bar;
 mod doctor;
+mod flight;
 mod hook;
 mod pane;
 mod process;
+mod rex;
 mod state;
 mod tmux;
 mod ui;
@@ -24,7 +34,7 @@ usage:
   atc bar [session] [--all]             render the fleet status row
   atc status [--json]                   report every tracked session
   atc state <status> [--title <t>]      report state for the current pane by hand
-  atc ui                                open the command center
+  atc ui                                open the command center (f for flights)
   atc sync                              refresh every window's glyphs (tmux runs this)
   atc seen <pane-id>                    drop a pane's escalation flag
   atc doctor                            check the installation
@@ -32,6 +42,7 @@ usage:
   atc ask <question>                    ask Claude about the current fleet
 
 states: idle working waiting blocked error
+tmux options: @atc_colour off, @atc_flight off
 ";
 
 fn main() {
@@ -187,32 +198,63 @@ fn cmd_hook(args: &[String]) {
     }
     let input = parse_payload(event, &raw);
 
-    let prev = state::load(&pane_id);
-    let was = prev.as_ref().map(|p| (p.status, p.stale));
-    match hook::apply(event, kind, &input, &pane_id, prev) {
-        Outcome::Update(mut st) => {
-            st.source = tool.id().to_string();
-            if let Err(e) = state::save(&st) {
-                log(&format!("could not save state for {pane_id}: {e}"));
+    let wrote = state::with_lock(&state::dir(), &pane_id, |dir| {
+        let prev = state::load_in(dir, &pane_id);
+        let was = prev.as_ref().map(|p| (p.status, p.stale));
+        let had = prev.as_ref().map_or(0, |p| p.subagents.len());
+        match hook::apply(event, kind, &input, &pane_id, prev) {
+            Outcome::Update(mut st) => {
+                st.source = tool.id().to_string();
+                if st.subagents.len() < had {
+                    log(&format!(
+                        "{event} for {pane_id} cleared {} of {had} agent records",
+                        had - st.subagents.len()
+                    ));
+                }
+                state::save_in(dir, &st)?;
+                // Tool events fire constantly; only touch tmux when what the
+                // bar actually draws has changed.
+                Ok(if was == Some((st.status, st.stale)) {
+                    Announce::Nothing
+                } else {
+                    Announce::Status(st.status)
+                })
             }
-            // Tool events fire constantly; only touch tmux when what the bar
-            // actually draws has changed.
-            if was != Some((st.status, st.stale)) {
-                tmux::set_pane_option(&pane_id, "@atc_state", st.status.label());
-                refresh_window_for(&pane_id);
-                tmux::refresh_client();
+            Outcome::Remove => state::remove_in(dir, &pane_id).map(|()| Announce::Gone),
+            Outcome::Ignore(reason) => {
+                log(&format!(
+                    "{event} for {pane_id} changed nothing: {reason:?}"
+                ));
+                Ok(Announce::Nothing)
             }
         }
-        Outcome::Remove => {
-            if let Err(e) = state::remove(&pane_id) {
-                log(&format!("could not clear state for {pane_id}: {e}"));
-            }
+    });
+    match wrote {
+        Ok(Announce::Nothing) => {}
+        Ok(Announce::Status(status)) => {
+            tmux::set_pane_option(&pane_id, "@atc_state", status.label());
+            refresh_window_for(&pane_id);
+            tmux::refresh_client();
+        }
+        Ok(Announce::Gone) => {
             tmux::unset_pane_option(&pane_id, "@atc_state");
             refresh_window_for(&pane_id);
             tmux::refresh_client();
         }
-        Outcome::Ignore => {}
+        Err(e) => log(&format!(
+            "{event} for {pane_id} dropped, {:?}: {e}",
+            e.failure_class()
+        )),
     }
+}
+
+/// What the fleet row needs doing once the pane file is written. tmux is never
+/// called while the pane's lock is held, because every other writer for that
+/// pane is waiting on it.
+enum Announce {
+    Nothing,
+    Status(Status),
+    Gone,
 }
 
 /// Window-level glyphs are read straight out of `@atc_win` by the status
@@ -261,14 +303,9 @@ fn cmd_sync() {
 }
 
 fn cmd_bar(args: &[String]) {
-    let opts = bar::RowOpts {
-        scope: if args.iter().any(|a| a == "--all") {
-            bar::Scope::Everything
-        } else {
-            bar::Scope::AiOnly
-        },
-        paint: bar::Paint::from_tmux(),
-    };
+    // Both of the row's options come out of one tmux call, because a key at a
+    // time costs a subprocess each and tmux draws this every couple of seconds.
+    let options = tmux::global_options();
     let session = args
         .iter()
         .find(|a| !a.starts_with("--") && !a.is_empty())
@@ -276,6 +313,15 @@ fn cmd_bar(args: &[String]) {
         .or_else(tmux::current_session);
     let states = state::all();
     let panes = tmux::list_panes();
+    let opts = bar::RowOpts {
+        scope: if args.iter().any(|a| a == "--all") {
+            bar::Scope::Everything
+        } else {
+            bar::Scope::AiOnly
+        },
+        paint: bar::Paint::from_option(options.get("@atc_colour").map(String::as_str)),
+        flights: bar::flights_on(&options).then(|| flight::for_fleet(&states, &panes)),
+    };
     let inv = bar::inventory(&states, &panes);
     println!("{}", bar::render(&inv, session.as_deref(), opts));
 }
@@ -284,89 +330,96 @@ fn cmd_status(args: &[String]) {
     let states = state::all();
     let panes = tmux::list_panes();
     let inv = bar::inventory(&states, &panes);
+    let flights = flight::for_fleet(&states, &panes);
 
     if args.iter().any(|a| a == "--json") {
-        print_status_json(&inv);
+        print_status_json(&inv, &flights);
     } else {
-        print_status_tree(&inv);
+        print_status_tree(&inv, &flights);
     }
 }
 
-/// Everything atc knows, for a manager session to reason over.
-fn print_status_json(inv: &[bar::Entry]) {
+type Flights = std::collections::HashMap<String, flight::Flight>;
+
+fn print_status_json(inv: &[bar::Entry], flights: &Flights) {
+    let doc = status_json(inv, flights);
+    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+}
+
+fn print_status_tree(inv: &[bar::Entry], flights: &Flights) {
+    println!("{}", status_lines(inv, flights).join("\n"));
+}
+
+/// Everything atc knows, for a manager session to reason over. Handed back
+/// rather than printed, so that what a reader outside atc gets can be asserted.
+pub(crate) fn status_json(inv: &[bar::Entry], flights: &Flights) -> serde_json::Value {
     let rows: Vec<serde_json::Value> = inv
         .iter()
         .map(|e| {
             serde_json::json!({
-                "pane_id": e.info.pane_id,
-                "session": e.info.session,
-                "window": e.info.window_index,
-                "pane": e.info.pane_index,
+                "pane_id": e.info.pane_id, "session": e.info.session, "kind": e.kind.label(),
+                "window": e.info.window_index, "pane": e.info.pane_index, "stale": e.stale(),
                 "address": format!("{}:{}", e.info.session, e.info.address()),
-                "window_name": e.info.window_name,
-                "kind": e.kind.label(),
-                "command": e.info.command,
-                "status": e.status().map(|s| s.label()),
-                "source": e.state.map(|s| s.source.clone()),
-                "detected": e.tool().map(|t| t.id()),
-                "subagents": e.subagents().iter().map(|a| serde_json::json!({
-                    "type": a.label(),
-                    "age_secs": a.age_secs(),
-                })).collect::<Vec<_>>(),
-                "stale": e.stale(),
-                "age_secs": e.state.map(|s| s.age_secs()),
-                "title": e.title(),
+                "window_name": e.info.window_name, "command": e.info.command,
+                "status": e.status().map(|s| s.label()), "title": e.title(),
+                "source": e.state.map(|s| s.source.clone()), "detected": e.tool().map(|t| t.id()),
+                "age_secs": e.state.map(|s| s.age_secs()), "tool": e.state.and_then(|s| s.tool.clone()),
                 "cwd": e.state.and_then(|s| s.cwd.clone()).unwrap_or_else(|| e.info.path.clone()),
-                "tool": e.state.and_then(|s| s.tool.clone()),
                 "last_message": e.state.and_then(|s| s.last_message.clone()),
+                "subagents": e.subagents().iter().map(|a| serde_json::json!({
+                    "type": a.label(), "age_secs": a.age_secs(), "tool": a.tool,
+                    "last_seen_secs": state::now().saturating_sub(a.last_seen_at()),
+                })).collect::<Vec<_>>(),
+                "flight": flights.get(&e.info.pane_id).map(flight::json),
             })
         })
         .collect();
-    let doc = serde_json::json!({ "panes": rows });
-    println!("{}", serde_json::to_string_pretty(&doc).unwrap_or_default());
+    serde_json::json!({ "panes": rows })
 }
 
-/// The same tree the popup draws, for a terminal.
-fn print_status_tree(inv: &[bar::Entry]) {
-    if inv.iter().all(|e| !e.kind.is_ai()) {
-        println!("no AI sessions");
-    }
+/// The same tree the popup draws, for a terminal, as the lines of it.
+pub(crate) fn status_lines(inv: &[bar::Entry], flights: &Flights) -> Vec<String> {
+    let mut out = Vec::new();
+    out.extend(
+        inv.iter()
+            .all(|e| !e.kind.is_ai())
+            .then(|| "no AI sessions".to_string()),
+    );
     for row in bar::tree(inv) {
         match row {
-            bar::TreeRow::Session(name) => println!("{name}"),
-            bar::TreeRow::Window { index, name } => println!("  {index} {name}"),
-            bar::TreeRow::Pane(i) => print_status_pane(&inv[i]),
+            bar::TreeRow::Session(name) => out.push(name),
+            bar::TreeRow::Window { index, name } => out.push(format!("  {index} {name}")),
+            bar::TreeRow::Pane(i) => pane_lines(&inv[i], flights, &mut out),
         }
     }
+    out
 }
 
 /// One pane, with whatever detail it has under it.
-fn print_status_pane(e: &bar::Entry) {
-    println!(
-        "    {} {:<24} {:<11} {:>5}  {}{}",
+fn pane_lines(e: &bar::Entry, flights: &Flights, out: &mut Vec<String>) {
+    let age = e
+        .state
+        .map_or_else(|| "-".to_string(), |s| state::fmt_age(s.age_secs()));
+    let status = e.status().map_or_else(|| e.kind.label(), |s| s.label());
+    out.push(format!(
+        "    {} {:<24} {status:<11} {age:>5}  {}{}",
         e.glyph(),
         truncate(&e.title(), 24),
-        e.status()
-            .map(|s| s.label())
-            .unwrap_or_else(|| e.kind.label()),
-        e.state
-            .map(|s| state::fmt_age(s.age_secs()))
-            .unwrap_or_else(|| "-".to_string()),
         e.info.address(),
         if e.stale() { "  (stale)" } else { "" },
-    );
+    ));
     for a in e.subagents() {
-        println!(
-            "        ⑂ {:<22} {:>5}",
-            a.label(),
-            state::fmt_age(a.age_secs())
-        );
+        let seen = state::fmt_age(a.age_secs());
+        out.push(format!("        \u{2442} {:<22} {seen:>5}", a.label()));
     }
     if let Some(tool) = e.state.and_then(|s| s.tool.as_ref()) {
-        println!("        tool: {tool}");
+        out.push(format!("        tool: {tool}"));
     }
     if let Some(msg) = e.state.and_then(|s| s.last_message.as_ref()) {
-        println!("        {}", truncate(msg, 68));
+        out.push(format!("        {}", truncate(msg, 68)));
+    }
+    if let Some(flight) = flights.get(&e.info.pane_id) {
+        out.extend(flight::lines(flight).iter().map(|l| format!("        {l}")));
     }
 }
 
@@ -384,21 +437,24 @@ fn cmd_state(args: &[String]) {
         std::process::exit(1);
     };
 
-    let mut st = state::load(&pane_id).unwrap_or_else(|| PaneState::new(&pane_id));
-    if st.status != status {
-        st.since = state::now();
-        st.stale = false;
-    }
-    st.status = status;
-    st.source = "manual".to_string();
-    if let Some(t) = flag(args, "--title") {
-        st.title = Some(t.to_string());
-    }
-    if let Err(e) = state::save(&st) {
+    let wrote = state::with_lock(&state::dir(), &pane_id, |dir| {
+        let mut st = state::load_in(dir, &pane_id).unwrap_or_else(|| PaneState::new(&pane_id));
+        if st.status != status {
+            st.since = state::now();
+            st.stale = false;
+        }
+        st.status = status;
+        st.source = "manual".to_string();
+        if let Some(t) = flag(args, "--title") {
+            st.title = Some(t.to_string());
+        }
+        state::save_in(dir, &st)
+    });
+    if let Err(e) = wrote {
         eprintln!("atc state: {e}");
         std::process::exit(1);
     }
-    tmux::set_pane_option(&pane_id, "@atc_state", st.status.label());
+    tmux::set_pane_option(&pane_id, "@atc_state", status.label());
     refresh_window_for(&pane_id);
     tmux::refresh_client();
 }
@@ -409,14 +465,17 @@ fn cmd_seen(args: &[String]) {
     let Some(pane_id) = args.first() else {
         return;
     };
-    let Some(mut st) = state::load(pane_id) else {
-        return;
-    };
-    if !st.stale {
-        return;
-    }
-    st.stale = false;
-    if state::save(&st).is_ok() {
+    let cleared = state::with_lock(&state::dir(), pane_id, |dir| {
+        let Some(mut st) = state::load_in(dir, pane_id) else {
+            return Ok(false);
+        };
+        if !st.stale {
+            return Ok(false);
+        }
+        st.stale = false;
+        state::save_in(dir, &st).map(|()| true)
+    });
+    if matches!(cleared, Ok(true)) {
         refresh_window_for(pane_id);
         tmux::refresh_client();
     }
@@ -431,6 +490,7 @@ fn cmd_ask(args: &[String]) {
     let states = state::all();
     let panes = tmux::list_panes();
     let inv = bar::inventory(&states, &panes);
+    let flights = flight::for_fleet(&states, &panes);
 
     let mut fleet = String::new();
     for e in inv.iter().filter(|e| e.kind.is_ai()) {
@@ -454,8 +514,10 @@ fn cmd_ask(args: &[String]) {
     }
 
     let prompt = format!(
-        "These are my current AI coding sessions in tmux:\n\n{fleet}\nQuestion: {question}\n\n\
-         Answer briefly, and name the tmux address of any session I should go to."
+        "These are my current AI coding sessions in tmux:\n\n{fleet}\n{}\
+         Question: {question}\n\n\
+         Answer briefly, and name the tmux address of any session I should go to.",
+        flight::fenced(inv.iter().filter_map(|e| flights.get(&e.info.pane_id)))
     );
     let status = std::process::Command::new("claude")
         .arg("-p")
@@ -669,9 +731,8 @@ mod tests {
                     "%1",
                     Some(state::PaneState::new("%1")),
                 );
-                assert_ne!(
-                    outcome,
-                    Outcome::Ignore,
+                assert!(
+                    !matches!(outcome, Outcome::Ignore(_)),
                     "{tool} registers {} -> {event}, which the handler ignores",
                     spec.event
                 );

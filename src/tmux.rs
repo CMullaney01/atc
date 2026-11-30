@@ -1,6 +1,7 @@
 //! The only place that shells out to tmux. Everything else works on the values
 //! this hands back, so the rest of atc can be tested with no tmux server.
 use crate::process::{base_command, command_lines, is_interpreter};
+use std::collections::HashMap;
 use std::process::Command;
 use std::time::Duration;
 
@@ -161,6 +162,41 @@ pub(crate) fn global_option(key: &str) -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 
+/// Every global option in one call, keyed by name.
+///
+/// `global_option` costs a subprocess per key, and the fleet row reads more
+/// than one of them every couple of seconds.
+pub(crate) fn global_options() -> HashMap<String, String> {
+    run(&["show-options", "-gq"])
+        .map(parse_options)
+        .unwrap_or_default()
+}
+
+/// One option per line, as `name value`. tmux quotes a value that holds a
+/// space, and nothing atc reads wants the quotes; a line with no value at all
+/// carries nothing to keep.
+fn parse_options(printed: String) -> HashMap<String, String> {
+    printed
+        .lines()
+        .filter_map(|line| line.split_once(' '))
+        .map(|(key, value)| (key.to_string(), unquoted(value.trim()).to_string()))
+        .collect()
+}
+
+fn unquoted(value: &str) -> &str {
+    value
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(value)
+}
+
+/// Whether one of atc's own options has been turned off. Only an explicit
+/// refusal counts, so an option nobody has set behaves the way it always has,
+/// and every option answers to the same words.
+pub(crate) fn switched_off(value: Option<&str>) -> bool {
+    matches!(value.map(str::trim), Some("off" | "0" | "no" | "false"))
+}
+
 pub(crate) fn set_window_option(target: &str, key: &str, value: &str) {
     fire(&["set-option", "-w", "-t", target, key, value]);
 }
@@ -256,6 +292,28 @@ pub(crate) fn escape_format(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_the_options_tmux_prints() {
+        let printed =
+            "@atc_colour off\n@atc_flight \"a b\"\nstatus-left \"#(atc sync)\"\nbell-action";
+        let options = parse_options(printed.to_string());
+        assert_eq!(options.get("@atc_colour").map(String::as_str), Some("off"));
+        assert_eq!(options.get("@atc_flight").map(String::as_str), Some("a b"));
+        assert_eq!(
+            options.get("bell-action"),
+            None,
+            "an option with no value says nothing"
+        );
+        assert!(switched_off(options.get("@atc_colour").map(String::as_str)));
+        assert!(!switched_off(
+            options.get("@atc_flight").map(String::as_str)
+        ));
+        assert!(
+            !switched_off(None),
+            "an option nobody set is not an option turned off"
+        );
+    }
 
     #[test]
     fn a_prompt_is_sent_as_text_rather_than_as_keys() {

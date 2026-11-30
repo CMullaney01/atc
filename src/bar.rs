@@ -1,6 +1,7 @@
 //! Builds the fleet row that tmux draws under the window list. tmux asks for it
 //! every couple of seconds, so this only ever formats values it is handed.
 use crate::agent::Tool;
+use crate::flight::Flight;
 use crate::pane::{self, Kind};
 use crate::state::{PaneState, Status, Subagent};
 use crate::tmux::{self, escape_format, PaneInfo};
@@ -149,13 +150,6 @@ type WindowGroup = (u32, String, Vec<usize>);
 /// One session and its windows.
 type SessionGroup = (String, Vec<WindowGroup>);
 
-/// Whether one of atc's tmux options has been turned off. Only an explicit
-/// refusal counts, so an option nobody has set behaves the way it always has,
-/// and every option answers to the same words.
-fn switched_off(value: Option<&str>) -> bool {
-    matches!(value.map(str::trim), Some("off" | "0" | "no" | "false"))
-}
-
 /// Groups panes under the window and session they live in, in the order tmux
 /// itself holds them.
 ///
@@ -207,11 +201,11 @@ pub(crate) enum Paint {
 
 impl Paint {
     pub(crate) fn from_tmux() -> Self {
-        Self::read(tmux::global_option("@atc_colour").as_deref())
+        Self::from_option(tmux::global_option("@atc_colour").as_deref())
     }
 
-    fn read(value: Option<&str>) -> Self {
-        if switched_off(value) {
+    pub(crate) fn from_option(value: Option<&str>) -> Self {
+        if tmux::switched_off(value) {
             Paint::Mono
         } else {
             Paint::Colour
@@ -247,6 +241,27 @@ pub(crate) enum Scope {
 pub(crate) struct RowOpts {
     pub(crate) scope: Scope,
     pub(crate) paint: Paint,
+    /// What the store says is running under each leader, or `None` when
+    /// `@atc_flight` is off, which draws the row as it was before flights.
+    pub(crate) flights: Option<HashMap<String, Flight>>,
+}
+
+impl RowOpts {
+    /// One cell for a leader the store says has agents running, nothing for any
+    /// other pane. Ten or more is a plus, because a second digit would cost the
+    /// row a column, and age withholds nothing: an open run is still an open run.
+    fn cell_for(&self, pane_id: &str) -> Option<&'static str> {
+        const DIGITS: [&str; 9] = ["¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"];
+        match self.flights.as_ref()?.get(pane_id)?.open_runs() {
+            0 => None,
+            open => Some(DIGITS.get(open - 1).copied().unwrap_or("⁺")),
+        }
+    }
+}
+
+/// Whether the row draws flight cells at all. Off restores the row as it was.
+pub(crate) fn flights_on(options: &HashMap<String, String>) -> bool {
+    !tmux::switched_off(options.get("@atc_flight").map(String::as_str))
 }
 
 /// The fleet row: one cluster per window, one glyph per pane.
@@ -262,9 +277,11 @@ pub(crate) fn render(entries: &[Entry], current_session: Option<&str>, opts: Row
         let entry = groups
             .entry((is_other, info.session.clone(), info.window_index))
             .or_insert_with(|| (info.window_name.clone(), Vec::new()));
+        let cell = opts.cell_for(&info.pane_id).unwrap_or("");
         entry.1.push((
             info.pane_index,
-            opts.paint.apply(e.glyph(), e.colour(), e.stale()),
+            opts.paint
+                .apply(&format!("{}{cell}", e.glyph()), e.colour(), e.stale()),
         ));
     }
 
@@ -332,10 +349,20 @@ pub(crate) fn window_glyphs(
 }
 
 #[cfg(test)]
+#[path = "bar_scenarios.rs"]
+mod bar_scenarios;
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn pane(id: &str, session: &str, w: u32, wname: &str, p: u32, cmd: &str) -> PaneInfo {
+    pub(super) fn pane(
+        id: &str,
+        session: &str,
+        w: u32,
+        wname: &str,
+        p: u32,
+        cmd: &str,
+    ) -> PaneInfo {
         PaneInfo {
             pane_id: id.to_string(),
             session: session.to_string(),
@@ -356,7 +383,7 @@ mod tests {
     /// The row with every style directive stripped, so a test about what is
     /// drawn does not break when the palette changes. A palette change broke
     /// one of these once.
-    fn visible(row: &str) -> String {
+    pub(super) fn visible(row: &str) -> String {
         let mut out = String::new();
         let mut rest = row;
         while let Some(open) = rest.find("#[") {
@@ -379,6 +406,7 @@ mod tests {
         RowOpts {
             scope: Scope::AiOnly,
             paint: Paint::Colour,
+            flights: None,
         }
     }
 
@@ -386,10 +414,11 @@ mod tests {
         RowOpts {
             scope: Scope::Everything,
             paint: Paint::Colour,
+            flights: None,
         }
     }
 
-    fn st(id: &str, status: Status) -> PaneState {
+    pub(super) fn st(id: &str, status: Status) -> PaneState {
         let mut s = PaneState::new(id);
         s.status = status;
         s
@@ -667,10 +696,10 @@ mod tests {
     #[test]
     fn only_an_explicit_refusal_turns_an_option_off() {
         for off in ["off", "0", "no", "false", " off "] {
-            assert_eq!(Paint::read(Some(off)), Paint::Mono, "{off:?}");
+            assert_eq!(Paint::from_option(Some(off)), Paint::Mono, "{off:?}");
         }
         for on in [None, Some(""), Some("on"), Some("yes"), Some("anything")] {
-            assert_eq!(Paint::read(on), Paint::Colour, "{on:?}");
+            assert_eq!(Paint::from_option(on), Paint::Colour, "{on:?}");
         }
     }
 

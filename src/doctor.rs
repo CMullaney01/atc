@@ -5,13 +5,22 @@
 //! Each check prints its own line and returns how many problems it found, so
 //! doctor reads as the list of checks it runs.
 use crate::agent::Tool;
+use crate::rex::{self, Snapshot, StoreError};
 use crate::state::PaneState;
+use crate::tmux::PaneInfo;
 use crate::{process, state, tmux};
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
 pub(crate) fn run() {
     let tracked = state::all();
-    let problems = check_tmux() + check_state_dir() + check_state_files() + check_agents(&tracked);
+    let panes = tmux::list_panes();
+    let problems = check_tmux()
+        + check_state_dir()
+        + check_state_files()
+        + check_agents(&tracked)
+        + check_stores(&tracked, &panes);
 
     match tmux::current_pane() {
         Some(p) => println!("ok    running inside tmux pane {p}"),
@@ -68,6 +77,125 @@ fn check_state_files() -> u32 {
 
 fn holds_a_pane_state(path: &std::path::Path) -> bool {
     std::fs::read_to_string(path).is_ok_and(|raw| serde_json::from_str::<PaneState>(&raw).is_ok())
+}
+
+/// The store versions atc was written against. One it has not seen is read and
+/// reported rather than refused: the handful of fields atc takes most likely
+/// survive a bump, and refusing would drop the feature instead of degrading it.
+const KNOWN_VERSIONS: [u64; 1] = [1];
+
+/// Whether the SuperRex store resolved for each tracked pane, and why not when
+/// it did not. Every other surface stays quiet about a store it could not use,
+/// so this is the only place a person can see what happened.
+fn check_stores(tracked: &[PaneState], panes: &[PaneInfo]) -> u32 {
+    let (lines, problems) = store_report(tracked, panes);
+    for line in lines {
+        println!("{line}");
+    }
+    problems
+}
+
+/// One line per tracked pane, then the count of files that were there and could
+/// not be used. A pane with no store at all is information, not a problem: most
+/// panes are not flights, and a repo that never ran 'rex init' has nothing
+/// wrong with it.
+fn store_report(tracked: &[PaneState], panes: &[PaneInfo]) -> (Vec<String>, u32) {
+    let dirs: HashMap<&str, &str> = panes
+        .iter()
+        .map(|info| (info.pane_id.as_str(), info.path.as_str()))
+        .collect();
+    let mut ordered: Vec<&PaneState> = tracked.iter().collect();
+    ordered.sort_by(|a, b| a.pane_id.cmp(&b.pane_id));
+
+    // Doctor reports on every tracked pane, and the lookup it needs runs git,
+    // so a directory several panes share is asked about once. Nothing is kept
+    // once this call returns.
+    let answered: RefCell<HashMap<PathBuf, Option<PathBuf>>> = RefCell::new(HashMap::new());
+    let once = |dir: &Path| {
+        if let Some(known) = answered.borrow().get(dir) {
+            return known.clone();
+        }
+        let found = rex::repo_of(dir);
+        answered
+            .borrow_mut()
+            .insert(dir.to_path_buf(), found.clone());
+        found
+    };
+
+    let mut lines = Vec::new();
+    let mut unusable = 0;
+    for pane in ordered {
+        let id = &pane.pane_id;
+        let Some(session) = pane.session_id.as_deref() else {
+            lines.push(format!(
+                "      {id} no session id reported, so no store is looked for"
+            ));
+            continue;
+        };
+        let Some(dir) = pane
+            .cwd
+            .as_deref()
+            .or_else(|| dirs.get(id.as_str()).copied())
+        else {
+            lines.push(format!(
+                "      {id} no directory to look in, so no store is looked for"
+            ));
+            continue;
+        };
+        let found = rex::claim(pane, tracked)
+            .and_then(|()| rex::snapshot_with(Path::new(dir), session, &once));
+        unusable += u32::from(could_not_be_used(&found));
+        lines.push(store_line(id, &found));
+    }
+    if lines.is_empty() {
+        return (lines, 0);
+    }
+    lines.push(match unusable {
+        0 => "ok    every store file atc found could be read".to_string(),
+        n => format!("WARN  {n} store file(s) could not be read or were not snapshots"),
+    });
+    (lines, unusable)
+}
+
+/// A file that is there and cannot be used is the case worth a person's
+/// attention. No file at all is not.
+fn could_not_be_used(found: &Result<Snapshot, StoreError>) -> bool {
+    matches!(
+        found,
+        Err(StoreError::Unreadable { .. }
+            | StoreError::Malformed { .. }
+            | StoreError::SessionMismatch { .. })
+    )
+}
+
+fn store_line(pane_id: &str, found: &Result<Snapshot, StoreError>) -> String {
+    match found {
+        Ok(snapshot) => format!(
+            "ok    {pane_id} store by {}, session matched, {}, {} open run(s)",
+            snapshot.route.label(),
+            version_note(snapshot.version),
+            snapshot.open_runs().count()
+        ),
+        Err(StoreError::Absent { .. }) => {
+            format!("      {pane_id} no store file, as in every repo with no 'rex init'")
+        }
+        Err(StoreError::SessionClaimed { by }) => {
+            format!("      {pane_id} store left to {by}, which holds the same session")
+        }
+        Err(
+            refused @ (StoreError::Unreadable { .. }
+            | StoreError::Malformed { .. }
+            | StoreError::SessionMismatch { .. }),
+        ) => format!("WARN  {pane_id} {refused}"),
+    }
+}
+
+fn version_note(version: Option<u64>) -> String {
+    match version {
+        Some(v) if KNOWN_VERSIONS.contains(&v) => format!("version {v}"),
+        Some(v) => format!("version {v} (not one atc has seen)"),
+        None => "no version in the file".to_string(),
+    }
 }
 
 fn check_agents(tracked: &[PaneState]) -> u32 {
@@ -240,6 +368,9 @@ fn expand_home(path: &str) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::env::var("HOME").ok()?).join(rest))
 }
 
+#[cfg(test)]
+#[path = "doctor_scenarios.rs"]
+mod doctor_scenarios;
 #[cfg(test)]
 mod tests {
     use super::*;
