@@ -16,21 +16,15 @@ use std::path::{Path, PathBuf};
 
 /// Reads one snapshot for one session, looking from `cwd` upwards.
 ///
+/// The lookup that locates the repository of a worktree is handed in, because
+/// it runs `git`: a caller with several panes in one directory answers it once
+/// for all of them, and a test runs without `git` at all. `repo_of` is the real
+/// one.
+///
 /// # Errors
 ///
 /// `Absent` when no file is found, `Unreadable` or `Malformed` for a file that
 /// cannot be used, `SessionMismatch` for one that belongs to another session.
-pub(crate) fn snapshot_for(cwd: &Path, session_id: &str) -> Result<Snapshot, StoreError> {
-    snapshot_with(cwd, session_id, &repo_of)
-}
-
-/// The same read with the repository lookup handed in, which is how a test runs
-/// without `git` and how a caller with several panes in one worktree pays for
-/// that lookup once.
-///
-/// # Errors
-///
-/// As `snapshot_for`.
 pub(crate) fn snapshot_with(
     cwd: &Path,
     session_id: &str,

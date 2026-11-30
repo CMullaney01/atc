@@ -9,8 +9,9 @@ use crate::rex::{self, Snapshot, StoreError};
 use crate::state::PaneState;
 use crate::tmux::PaneInfo;
 use crate::{process, state, tmux};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) fn run() {
     let tracked = state::all();
@@ -106,6 +107,21 @@ fn store_report(tracked: &[PaneState], panes: &[PaneInfo]) -> (Vec<String>, u32)
     let mut ordered: Vec<&PaneState> = tracked.iter().collect();
     ordered.sort_by(|a, b| a.pane_id.cmp(&b.pane_id));
 
+    // Doctor reports on every tracked pane, and the lookup it needs runs git,
+    // so a directory several panes share is asked about once. Nothing is kept
+    // once this call returns.
+    let answered: RefCell<HashMap<PathBuf, Option<PathBuf>>> = RefCell::new(HashMap::new());
+    let once = |dir: &Path| {
+        if let Some(known) = answered.borrow().get(dir) {
+            return known.clone();
+        }
+        let found = rex::repo_of(dir);
+        answered
+            .borrow_mut()
+            .insert(dir.to_path_buf(), found.clone());
+        found
+    };
+
     let mut lines = Vec::new();
     let mut unusable = 0;
     for pane in ordered {
@@ -126,8 +142,8 @@ fn store_report(tracked: &[PaneState], panes: &[PaneInfo]) -> (Vec<String>, u32)
             ));
             continue;
         };
-        let found =
-            rex::claim(pane, tracked).and_then(|()| rex::snapshot_for(Path::new(dir), session));
+        let found = rex::claim(pane, tracked)
+            .and_then(|()| rex::snapshot_with(Path::new(dir), session, &once));
         unusable += u32::from(could_not_be_used(&found));
         lines.push(store_line(id, &found));
     }
